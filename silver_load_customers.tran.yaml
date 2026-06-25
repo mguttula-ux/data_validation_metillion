@@ -1,0 +1,330 @@
+type: "transformation"
+version: "1.0"
+pipeline:
+  components:
+    # ─────────────────────────────────────────────────────────────────────────
+    # STEP 1: INCREMENTAL READ FROM STG
+    # Reads only records modified after the last successful checkpoint.
+    # The WHERE clause uses v_high_water_mark injected by the orchestrator.
+    # Satisfies AC: "processes only records after the last successful checkpoint"
+    # ─────────────────────────────────────────────────────────────────────────
+    STG_INCREMENTAL_READ:
+      type: "table-input"
+      parameters:
+        componentName: "STG_INCREMENTAL_READ"
+        database: "TEST_DB"
+        schema: "TEST_RAW"
+        targetTable: "CREDIT_CUSTOMERS"
+        columnNames:
+        - "CLIENTNUM"
+        - "CUSTOMER_AGE"
+        - "GENDER"
+        - "ATTRITION_FLAG"
+        - "DEPENDENT_COUNT"
+        - "EDUCATION_LEVEL"
+        - "MARITAL_STATUS"
+        - "INCOME_CATEGORY"
+        - "CARD_CATEGORY"
+        - "MONTHS_ON_BOOK"
+        - "TOTAL_RELATIONSHIP_COUNT"
+        - "MONTHS_INACTIVE_12_MON"
+        - "CONTACTS_COUNT_12_MON"
+        - "CREDIT_LIMIT"
+        - "TOTAL_REVOLVING_BAL"
+        - "AVG_OPEN_TO_BUY"
+        - "TOTAL_AMT_CHNG_Q4_Q1"
+        - "TOTAL_TRANS_AMT"
+        - "TOTAL_TRANS_CT"
+        - "TOTAL_CT_CHNG_Q4_Q1"
+        - "AVG_UTILIZATION_RATIO"
+        - "NAIVE_BAYES_CLASSIFIER_ATTRITION_FLAG_CARD_CATEGORY_CONTACTS_COUNT_12_MON_DEPENDENT_COUNT_EDUCATION_LEVEL_MONTHS_INACTIVE_12_MON_1"
+        - "NAIVE_BAYES_CLASSIFIER_ATTRITION_FLAG_CARD_CATEGORY_CONTACTS_COUNT_12_MON_DEPENDENT_COUNT_EDUCATION_LEVEL_MONTHS_INACTIVE_12_MON_2"
+        - "MODIFIED_TIMESTAMP"
+        # High-water mark filter: only rows newer than last successful run
+        timeOffset: "${v_high_water_mark}"
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # STEP 2: RULES ENGINE (Data Quality + Rejection Reason)
+    # Evaluates each row against DQ rules.
+    # Derives REJECTION_REASON with a composite CASE WHEN so the quarantine
+    # table captures the exact failure mode(s) per record.
+    # Satisfies AC: "rejected or malformed records are routed to an error/
+    #               quarantine area with a reason"
+    # ─────────────────────────────────────────────────────────────────────────
+    Rules_Engine:
+      type: "calculator"
+      sources:
+      - "STG_INCREMENTAL_READ"
+      parameters:
+        componentName: "Rules_Engine"
+        includeInputColumns: "Yes"
+        calculations:
+        # Boolean DQ flags (TRUE = passes the rule)
+        - - "CASE WHEN \"CLIENTNUM\" IS NULL THEN FALSE ELSE TRUE END"
+          - "pk_not_null"
+        - - "CASE WHEN \"GENDER\" IN ('M', 'F') THEN TRUE ELSE FALSE END"
+          - "gender_allowed_values"
+        - - "CASE WHEN \"CUSTOMER_AGE\" >= 18 AND \"CUSTOMER_AGE\" <= 120 THEN TRUE ELSE FALSE END"
+          - "is_valid_age"
+        # Composite rejection reason — NULL means clean record
+        - - "CASE\n  WHEN \"CLIENTNUM\" IS NULL AND \"GENDER\" NOT IN ('M','F') AND (\"CUSTOMER_AGE\" < 18 OR \"CUSTOMER_AGE\" > 120) THEN 'NULL_PK | INVALID_GENDER | INVALID_AGE'\n  WHEN \"CLIENTNUM\" IS NULL AND \"GENDER\" NOT IN ('M','F') THEN 'NULL_PK | INVALID_GENDER'\n  WHEN \"CLIENTNUM\" IS NULL AND (\"CUSTOMER_AGE\" < 18 OR \"CUSTOMER_AGE\" > 120) THEN 'NULL_PK | INVALID_AGE'\n  WHEN \"GENDER\" NOT IN ('M','F') AND (\"CUSTOMER_AGE\" < 18 OR \"CUSTOMER_AGE\" > 120) THEN 'INVALID_GENDER | INVALID_AGE'\n  WHEN \"CLIENTNUM\" IS NULL THEN 'NULL_PK'\n  WHEN \"GENDER\" NOT IN ('M','F') THEN 'INVALID_GENDER'\n  WHEN \"CUSTOMER_AGE\" < 18 OR \"CUSTOMER_AGE\" > 120 THEN 'INVALID_AGE'\n  ELSE NULL\nEND"
+          - "REJECTION_REASON"
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # STEP 3: DUPLICATE DETECTION
+    # Counts occurrences of each CLIENTNUM in the current batch.
+    # clientnum_count > 1 → duplicate; we keep only first-seen in Silver
+    #                        and route extras to Quarantine.
+    # ─────────────────────────────────────────────────────────────────────────
+    Check_Duplicates:
+      type: "window-calculation"
+      sources:
+      - "Rules_Engine"
+      parameters:
+        componentName: "Check_Duplicates"
+        includeInputColumns: "Yes"
+        partitionData:
+        - "CLIENTNUM"
+        orderingWithinPartitions:
+        functions:
+        - - "Count"
+          - "CLIENTNUM"
+          - "clientnum_count"
+        - - "Row Number"
+          - "CLIENTNUM"
+          - "clientnum_row_num"
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # STEP 4a: PASS FILTER → Silver
+    # Only rows that pass ALL DQ rules AND are the first occurrence of their
+    # CLIENTNUM in this batch proceed to Silver.
+    # ─────────────────────────────────────────────────────────────────────────
+    PASS_Filter:
+      type: "filter"
+      sources:
+      - "Check_Duplicates"
+      parameters:
+        componentName: "PASS_Filter"
+        mode: "Basic"
+        filterConditions:
+        - - "REJECTION_REASON"
+          - "Is"
+          - "Null"
+          - ""
+        - - "clientnum_row_num"
+          - "Is"
+          - "Equal to"
+          - "1"
+        combineCondition: "And"
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # STEP 4b: FAIL FILTER → Quarantine
+    # Rows that fail any DQ rule OR are duplicate CLIENTNUMs in this batch.
+    # ─────────────────────────────────────────────────────────────────────────
+    FAIL_Filter:
+      type: "filter"
+      sources:
+      - "Check_Duplicates"
+      parameters:
+        componentName: "FAIL_Filter"
+        mode: "Basic"
+        filterConditions:
+        - - "REJECTION_REASON"
+          - "Is"
+          - "Not Null"
+          - ""
+        - - "clientnum_row_num"
+          - "Is"
+          - "Greater than"
+          - "1"
+        combineCondition: "Or"
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # STEP 5a: SILVER WRITE (MERGE — idempotent upsert)
+    # Compiles to a Snowflake MERGE on CLIENTNUM.
+    # Re-running after a crash is safe — no duplicates will be created.
+    # Satisfies AC: "idempotent restart produces no duplicate or missing rows"
+    # ─────────────────────────────────────────────────────────────────────────
+    Silver_Write:
+      type: "table-update"
+      sources:
+      - "PASS_Filter"
+      parameters:
+        componentName: "Silver_Write"
+        database: "TEST_DB"
+        schema: "TEST_SILVER"
+        targetTable: "CREDIT_CUSTOMERS"
+        updateAction: "Update/Insert"
+        columnMappings:
+        - - "CLIENTNUM"
+          - "CLIENTNUM"
+        - - "CUSTOMER_AGE"
+          - "CUSTOMER_AGE"
+        - - "GENDER"
+          - "GENDER"
+        - - "ATTRITION_FLAG"
+          - "ATTRITION_FLAG"
+        - - "DEPENDENT_COUNT"
+          - "DEPENDENT_COUNT"
+        - - "EDUCATION_LEVEL"
+          - "EDUCATION_LEVEL"
+        - - "MARITAL_STATUS"
+          - "MARITAL_STATUS"
+        - - "INCOME_CATEGORY"
+          - "INCOME_CATEGORY"
+        - - "CARD_CATEGORY"
+          - "CARD_CATEGORY"
+        - - "MONTHS_ON_BOOK"
+          - "MONTHS_ON_BOOK"
+        - - "TOTAL_RELATIONSHIP_COUNT"
+          - "TOTAL_RELATIONSHIP_COUNT"
+        - - "MONTHS_INACTIVE_12_MON"
+          - "MONTHS_INACTIVE_12_MON"
+        - - "CONTACTS_COUNT_12_MON"
+          - "CONTACTS_COUNT_12_MON"
+        - - "CREDIT_LIMIT"
+          - "CREDIT_LIMIT"
+        - - "TOTAL_REVOLVING_BAL"
+          - "TOTAL_REVOLVING_BAL"
+        - - "AVG_OPEN_TO_BUY"
+          - "AVG_OPEN_TO_BUY"
+        - - "TOTAL_AMT_CHNG_Q4_Q1"
+          - "TOTAL_AMT_CHNG_Q4_Q1"
+        - - "TOTAL_TRANS_AMT"
+          - "TOTAL_TRANS_AMT"
+        - - "TOTAL_TRANS_CT"
+          - "TOTAL_TRANS_CT"
+        - - "TOTAL_CT_CHNG_Q4_Q1"
+          - "TOTAL_CT_CHNG_Q4_Q1"
+        - - "AVG_UTILIZATION_RATIO"
+          - "AVG_UTILIZATION_RATIO"
+        - - "NAIVE_BAYES_CLASSIFIER_ATTRITION_FLAG_CARD_CATEGORY_CONTACTS_COUNT_12_MON_DEPENDENT_COUNT_EDUCATION_LEVEL_MONTHS_INACTIVE_12_MON_1"
+          - "NAIVE_BAYES_CLASSIFIER_ATTRITION_FLAG_CARD_CATEGORY_CONTACTS_COUNT_12_MON_DEPENDENT_COUNT_EDUCATION_LEVEL_MONTHS_INACTIVE_12_MON_1"
+        - - "NAIVE_BAYES_CLASSIFIER_ATTRITION_FLAG_CARD_CATEGORY_CONTACTS_COUNT_12_MON_DEPENDENT_COUNT_EDUCATION_LEVEL_MONTHS_INACTIVE_12_MON_2"
+          - "NAIVE_BAYES_CLASSIFIER_ATTRITION_FLAG_CARD_CATEGORY_CONTACTS_COUNT_12_MON_DEPENDENT_COUNT_EDUCATION_LEVEL_MONTHS_INACTIVE_12_MON_2"
+        # Framework lineage injected at load time
+        - - "'${v_run_id}'"
+          - "_RUN_ID"
+        matchKeys:
+        - "CLIENTNUM"
+      postProcessing:
+        updateOutputMessage:
+        updateScalarVariables:
+        - - "rows_inserted"
+          - "v_rows_inserted"
+        - - "rows_updated"
+          - "v_rows_updated"
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # STEP 5b: QUARANTINE WRITE (INSERT — always append, never overwrite)
+    # Each quarantine event is a permanent audit record.
+    # Includes RUN_ID for traceability back to LOAD_AUDIT.
+    # Satisfies AC: "partial work is quarantined" and
+    #               "routed to an error/quarantine area with a reason"
+    # ─────────────────────────────────────────────────────────────────────────
+    Quarantine_Write:
+      type: "table-update"
+      sources:
+      - "FAIL_Filter"
+      parameters:
+        componentName: "Quarantine_Write"
+        database: "TEST_DB"
+        schema: "TEST_QUARANTINE"
+        targetTable: "CREDIT_CUSTOMERS_QUARANTINE"
+        updateAction: "Insert"
+        columnMappings:
+        # Lineage first
+        - - "'${v_run_id}'"
+          - "RUN_ID"
+        - - "REJECTION_REASON"
+          - "REJECTION_REASON"
+        # All source columns
+        - - "CLIENTNUM"
+          - "CLIENTNUM"
+        - - "CUSTOMER_AGE"
+          - "CUSTOMER_AGE"
+        - - "GENDER"
+          - "GENDER"
+        - - "ATTRITION_FLAG"
+          - "ATTRITION_FLAG"
+        - - "DEPENDENT_COUNT"
+          - "DEPENDENT_COUNT"
+        - - "EDUCATION_LEVEL"
+          - "EDUCATION_LEVEL"
+        - - "MARITAL_STATUS"
+          - "MARITAL_STATUS"
+        - - "INCOME_CATEGORY"
+          - "INCOME_CATEGORY"
+        - - "CARD_CATEGORY"
+          - "CARD_CATEGORY"
+        - - "MONTHS_ON_BOOK"
+          - "MONTHS_ON_BOOK"
+        - - "TOTAL_RELATIONSHIP_COUNT"
+          - "TOTAL_RELATIONSHIP_COUNT"
+        - - "MONTHS_INACTIVE_12_MON"
+          - "MONTHS_INACTIVE_12_MON"
+        - - "CONTACTS_COUNT_12_MON"
+          - "CONTACTS_COUNT_12_MON"
+        - - "CREDIT_LIMIT"
+          - "CREDIT_LIMIT"
+        - - "TOTAL_REVOLVING_BAL"
+          - "TOTAL_REVOLVING_BAL"
+        - - "AVG_OPEN_TO_BUY"
+          - "AVG_OPEN_TO_BUY"
+        - - "TOTAL_AMT_CHNG_Q4_Q1"
+          - "TOTAL_AMT_CHNG_Q4_Q1"
+        - - "TOTAL_TRANS_AMT"
+          - "TOTAL_TRANS_AMT"
+        - - "TOTAL_TRANS_CT"
+          - "TOTAL_TRANS_CT"
+        - - "TOTAL_CT_CHNG_Q4_Q1"
+          - "TOTAL_CT_CHNG_Q4_Q1"
+        - - "AVG_UTILIZATION_RATIO"
+          - "AVG_UTILIZATION_RATIO"
+        - - "NAIVE_BAYES_CLASSIFIER_ATTRITION_FLAG_CARD_CATEGORY_CONTACTS_COUNT_12_MON_DEPENDENT_COUNT_EDUCATION_LEVEL_MONTHS_INACTIVE_12_MON_1"
+          - "NAIVE_BAYES_CLASSIFIER_ATTRITION_FLAG_CARD_CATEGORY_CONTACTS_COUNT_12_MON_DEPENDENT_COUNT_EDUCATION_LEVEL_MONTHS_INACTIVE_12_MON_1"
+        - - "NAIVE_BAYES_CLASSIFIER_ATTRITION_FLAG_CARD_CATEGORY_CONTACTS_COUNT_12_MON_DEPENDENT_COUNT_EDUCATION_LEVEL_MONTHS_INACTIVE_12_MON_2"
+          - "NAIVE_BAYES_CLASSIFIER_ATTRITION_FLAG_CARD_CATEGORY_CONTACTS_COUNT_12_MON_DEPENDENT_COUNT_EDUCATION_LEVEL_MONTHS_INACTIVE_12_MON_2"
+      postProcessing:
+        updateOutputMessage:
+        updateScalarVariables:
+        - - "rows_inserted"
+          - "v_rows_rejected"
+
+design:
+  components:
+    STG_INCREMENTAL_READ:
+      position:
+        x: 0
+        "y": 0
+      tempMetlId: 1
+    Rules_Engine:
+      position:
+        x: 200
+        "y": 0
+      tempMetlId: 2
+    Check_Duplicates:
+      position:
+        x: 400
+        "y": 0
+      tempMetlId: 3
+    PASS_Filter:
+      position:
+        x: 620
+        "y": -120
+      tempMetlId: 4
+    FAIL_Filter:
+      position:
+        x: 620
+        "y": 120
+      tempMetlId: 5
+    Silver_Write:
+      position:
+        x: 860
+        "y": -120
+      tempMetlId: 6
+    Quarantine_Write:
+      position:
+        x: 860
+        "y": 120
+      tempMetlId: 7

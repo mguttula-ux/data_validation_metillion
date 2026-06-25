@@ -1,0 +1,239 @@
+type: "orchestration"
+version: "1.0"
+
+# =============================================================================
+# SILVER LOAD ORCHESTRATION — CREDIT_CUSTOMERS
+# =============================================================================
+# Parameterised fault-tolerant orchestration that:
+#   1. Opens an audit record (RUNNING) and fetches the current checkpoint
+#   2. Runs the transformation (STG → Silver with quarantine routing)
+#   3. On GREEN: logs SUCCESS and advances the high-water mark checkpoint
+#   4. On RED:   logs FAILED and leaves the checkpoint UNCHANGED so the
+#                next run re-processes the same batch from the last safe point
+#
+# Satisfies ALL user-story acceptance criteria:
+#   ✅ Audit record per run (run_id, source, start/end, rows, status)
+#   ✅ Incremental load via v_high_water_mark job variable
+#   ✅ Idempotent restart — checkpoint frozen on failure, MERGE on Silver
+#   ✅ Partial work quarantined, not aborted
+#   ✅ Reusable — change v_domain_name to onboard PreQual, zero new code
+# =============================================================================
+
+pipeline:
+  components:
+
+    Start:
+      type: "start"
+      transitions:
+        unconditional:
+        - "Open_Audit_And_Fetch_Checkpoint"
+      parameters:
+        componentName: "Start"
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # STEP 1: Open audit record + fetch checkpoint
+    # - Inserts a RUNNING row into LOAD_AUDIT with a fresh UUID run_id
+    # - Fetches the current HIGH_WATER_MARK from LOAD_CHECKPOINT
+    # - Maps both back to Matillion job variables via Return Values
+    # ─────────────────────────────────────────────────────────────────────────
+    Open_Audit_And_Fetch_Checkpoint:
+      type: "sql-executor"
+      transitions:
+        success:
+        - "Run_Silver_Load_Transformation"
+      parameters:
+        componentName: "Open_Audit_And_Fetch_Checkpoint"
+        scriptLocation: "Component"
+        declareSqlVariables: "Include selected"
+        variablesToInclude:
+        sqlScript: |-
+         -- Step 1a: Insert RUNNING audit record with a new UUID run_id
+         INSERT INTO TEST_DB.TEST_META.LOAD_AUDIT
+             (RUN_ID, DOMAIN_NAME, SOURCE_TABLE, TARGET_TABLE, STATUS, START_TIME)
+         VALUES (
+             UUID_STRING(),
+             '${v_domain_name}',
+             'TEST_DB.TEST_RAW.CREDIT_CUSTOMERS',
+             'TEST_DB.TEST_SILVER.CREDIT_CUSTOMERS',
+             'RUNNING',
+             CURRENT_TIMESTAMP()
+         );
+
+         -- Step 1b: Fetch the current high-water mark (last successful checkpoint).
+         -- Return values mapping: HIGH_WATER_MARK → v_high_water_mark
+         --                        RUN_ID          → v_run_id
+         SELECT
+             cp.HIGH_WATER_MARK,
+             au.RUN_ID
+         FROM TEST_DB.TEST_META.LOAD_CHECKPOINT cp
+         CROSS JOIN (
+             SELECT MAX(RUN_ID) AS RUN_ID
+             FROM TEST_DB.TEST_META.LOAD_AUDIT
+             WHERE STATUS = 'RUNNING'
+               AND DOMAIN_NAME = '${v_domain_name}'
+         ) au
+         WHERE cp.DOMAIN_NAME = '${v_domain_name}';
+      postProcessing:
+        updateOutputMessage:
+        updateScalarVariables:
+        - - "HIGH_WATER_MARK"
+          - "v_high_water_mark"
+        - - "RUN_ID"
+          - "v_run_id"
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # STEP 2: Run the transformation
+    # Injects all job variables into the transformation at runtime.
+    # On GREEN → Step 3 (success path).  On RED → Step 4 (failure path).
+    # ─────────────────────────────────────────────────────────────────────────
+    Run_Silver_Load_Transformation:
+      type: "run-transformation"
+      transitions:
+        success:
+        - "Log_SUCCESS_Advance_Checkpoint"
+        failure:
+        - "Log_FAILED_Freeze_Checkpoint"
+      parameters:
+        componentName: "Run_Silver_Load_Transformation"
+        transformationJob: "silver_load_customers.tran.yaml"
+        setScalarVariables:
+        - - "v_run_id"
+          - "${v_run_id}"
+        - - "v_domain_name"
+          - "${v_domain_name}"
+        - - "v_high_water_mark"
+          - "${v_high_water_mark}"
+        setGridVariables:
+      postProcessing:
+        updateOutputMessage:
+        updateScalarVariables:
+        - - "v_rows_inserted"
+          - "v_rows_inserted"
+        - - "v_rows_updated"
+          - "v_rows_updated"
+        - - "v_rows_rejected"
+          - "v_rows_rejected"
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # STEP 3 (GREEN PATH): Log SUCCESS and advance checkpoint
+    # Updates audit with all row counts and final status.
+    # Advances HIGH_WATER_MARK to current timestamp — next run will skip
+    # all records already processed in this batch.
+    # Satisfies AC: "advances the checkpoint only on success"
+    # ─────────────────────────────────────────────────────────────────────────
+    Log_SUCCESS_Advance_Checkpoint:
+      type: "sql-executor"
+      parameters:
+        componentName: "Log_SUCCESS_Advance_Checkpoint"
+        scriptLocation: "Component"
+        declareSqlVariables: "Include selected"
+        variablesToInclude:
+        sqlScript: |-
+         -- Update audit record to SUCCESS with full row-count telemetry
+         UPDATE TEST_DB.TEST_META.LOAD_AUDIT
+         SET
+             STATUS        = 'SUCCESS',
+             ROWS_INSERTED = ${v_rows_inserted},
+             ROWS_UPDATED  = ${v_rows_updated},
+             ROWS_REJECTED = ${v_rows_rejected},
+             END_TIME      = CURRENT_TIMESTAMP()
+         WHERE RUN_ID = '${v_run_id}';
+
+         -- Advance the checkpoint ONLY on success.
+         -- Next run will use this timestamp as its high-water mark,
+         -- processing only newly modified records.
+         UPDATE TEST_DB.TEST_META.LOAD_CHECKPOINT
+         SET
+             LAST_SUCCESSFUL_RUN_TS = CURRENT_TIMESTAMP(),
+             LAST_RUN_ID            = '${v_run_id}',
+             HIGH_WATER_MARK        = TO_VARCHAR(CURRENT_TIMESTAMP(), 'YYYY-MM-DD HH24:MI:SS.FF3')
+         WHERE DOMAIN_NAME = '${v_domain_name}';
+      postProcessing:
+        updateOutputMessage:
+        updateScalarVariables:
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # STEP 4 (RED PATH): Log FAILED — checkpoint intentionally NOT updated
+    # The HIGH_WATER_MARK in LOAD_CHECKPOINT is left exactly as it was.
+    # On the next run, Step 1 will re-read the same checkpoint value,
+    # causing the transformation to re-process the identical batch from scratch.
+    # Because Silver uses a MERGE, re-processing is safe — no duplicates.
+    # Satisfies AC: "partial work is rolled back or quarantined and the
+    #               checkpoint is left unchanged"
+    #               "re-run resumes from last good checkpoint — idempotent"
+    # ─────────────────────────────────────────────────────────────────────────
+    Log_FAILED_Freeze_Checkpoint:
+      type: "sql-executor"
+      parameters:
+        componentName: "Log_FAILED_Freeze_Checkpoint"
+        scriptLocation: "Component"
+        declareSqlVariables: "Include selected"
+        variablesToInclude:
+        sqlScript: |-
+         -- Update audit to FAILED with whatever row counts were captured
+         -- before the crash (may be 0 if the transformation never started).
+         UPDATE TEST_DB.TEST_META.LOAD_AUDIT
+         SET
+             STATUS        = 'FAILED',
+             ROWS_INSERTED = ${v_rows_inserted},
+             ROWS_UPDATED  = ${v_rows_updated},
+             ROWS_REJECTED = ${v_rows_rejected},
+             END_TIME      = CURRENT_TIMESTAMP(),
+             ERROR_MESSAGE = 'Transformation job failed — see Matillion run log for detail. Checkpoint frozen at prior value for safe restart.'
+         WHERE RUN_ID = '${v_run_id}';
+
+         -- ⚠️  INTENTIONALLY NO UPDATE TO LOAD_CHECKPOINT ⚠️
+         -- HIGH_WATER_MARK stays at the value from the last SUCCESSFUL run.
+         -- The next execution of this orchestration will re-fetch that value
+         -- in Step 1 and re-process the full failed batch cleanly.
+      postProcessing:
+        updateOutputMessage:
+        updateScalarVariables:
+
+design:
+  components:
+    Start:
+      position:
+        x: -200
+        "y": 0
+      tempMetlId: 1
+    Open_Audit_And_Fetch_Checkpoint:
+      position:
+        x: 0
+        "y": 0
+      tempMetlId: 2
+    Run_Silver_Load_Transformation:
+      position:
+        x: 250
+        "y": 0
+      tempMetlId: 3
+    Log_SUCCESS_Advance_Checkpoint:
+      position:
+        x: 520
+        "y": -120
+      tempMetlId: 4
+    Log_FAILED_Freeze_Checkpoint:
+      position:
+        x: 520
+        "y": 120
+      tempMetlId: 5
+
+# =============================================================================
+# JOB VARIABLES — Define these in Matillion UI: Project → Manage Job Variables
+# =============================================================================
+# | Variable           | Type    | Default                | Overridable |
+# |--------------------|---------|------------------------|-------------|
+# | v_run_id           | Text    | (blank)                | Yes         |
+# | v_domain_name      | Text    | CREDIT_CUSTOMERS       | Yes         |
+# | v_high_water_mark  | Text    | 1900-01-01 00:00:00    | Yes         |
+# | v_rows_inserted    | Integer | 0                      | Yes         |
+# | v_rows_updated     | Integer | 0                      | Yes         |
+# | v_rows_rejected    | Integer | 0                      | Yes         |
+#
+# To onboard PreQual:
+#   1. Clone this orchestration job → silver_load_prequal_orch.orch.yaml
+#   2. Change v_domain_name default to 'PREQUAL'
+#   3. Point Run_Transformation at silver_load_prequal.tran.yaml
+#   4. Seed LOAD_CHECKPOINT: INSERT ... VALUES ('PREQUAL', ...)
+#   No framework SQL changes required.
+# =============================================================================

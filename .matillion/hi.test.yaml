@@ -1,0 +1,144 @@
+type: "test"
+version: "1.0"
+pipeline:
+  metadata:
+    description: ""
+  components:
+    Start:
+      type: "start"
+      transitions:
+        unconditional:
+        - "Create Test Schema"
+      parameters:
+        componentName: "Start"
+    Test completed successfully:
+      type: "end-success"
+      parameters:
+        componentName: "Test completed successfully"
+      postProcessing:
+        updateOutputMessage: "Test case ${sysvar.thisPipeline.fullName} successful"
+        updateScalarVariables:
+    Create Test Schema:
+      type: "sql-executor"
+      parameters:
+        componentName: "Create Test Schema"
+        scriptLocation: "Component"
+        enableVariableResolution: "No"
+        sqlScript:
+    Run Pipeline to Test:
+      type: "run-pipeline-to-test"
+      parameters:
+        componentName: "Run Pipeline to Test"
+        pipelineToTest: "TEST.orch.yaml"
+    Drop Test Schema:
+      type: "sql-executor"
+      transitions:
+        success:
+        - "Test completed successfully"
+      parameters:
+        componentName: "Drop Test Schema"
+        scriptLocation: "Component"
+        sqlScript: |-
+          --Drop test schema
+          DROP SCHEMA IF EXISTS ${test_database}."${test_schema}";
+  variables:
+    test_database:
+      metadata:
+        type: "TEXT"
+        description: ""
+        scope: "SHARED"
+        visibility: "PUBLIC"
+      defaultValue: "${sysvar.environment.defaults.database}"
+    test_schema:
+      metadata:
+        type: "TEXT"
+        description: ""
+        scope: "SHARED"
+        visibility: "PUBLIC"
+      defaultValue: "TEST_${sysvar.thisPipeline.executionId}"
+design:
+  components:
+    Drop Test Schema:
+      position:
+        x: 1140
+        "y": 0
+      tempMetlId: 5
+    Start:
+      position:
+        x: -320
+        "y": 0
+      tempMetlId: 1
+    Run Pipeline to Test:
+      position:
+        x: 520
+        "y": 0
+      tempMetlId: 4
+    Test completed successfully:
+      position:
+        x: 1340
+        "y": 0
+      tempMetlId: 2
+    Create Test Schema:
+      position:
+        x: -150
+        "y": 0
+      tempMetlId: 3
+  notes:
+    "1":
+      position:
+        x: -220
+        "y": -170
+      size:
+        height: 268
+        width: 210
+      theme: "yellow"
+      content: |-
+        #### Test schema set up
+
+        Sets up a temporary test schema to perform the test. Remove if not needed
+    "2":
+      position:
+        x: 410
+        "y": -170
+      size:
+        height: 268
+        width: 270
+      theme: "green"
+      content: |
+        ####  Run pipeline to test
+    "3":
+      position:
+        x: 1050
+        "y": -170
+      size:
+        height: 268
+        width: 230
+      theme: "yellow"
+      content: |-
+        #### Test schema tear down
+
+        Tears down the temporary test schema. Remove if not needed
+    "4":
+      position:
+        x: 70
+        "y": -170
+      size:
+        height: 268
+        width: 250
+      theme: "green"
+      content: "#### Set up test input data"
+    "5":
+      position:
+        x: 740
+        "y": -170
+      size:
+        height: 268
+        width: 260
+      theme: "green"
+      content: |-
+        #### Assert outputs of test
+        Declare the what you want to test, such as:
+        * Table metadata
+        * Number of rows
+        * Table value
+        * Variable value

@@ -1,0 +1,148 @@
+type: "transformation"
+version: "1.0"
+pipeline:
+  components:
+    CREDIT_CUSTOMERS:
+      type: "table-input"
+      parameters:
+        componentName: "CREDIT_CUSTOMERS"
+        database: "TEST_DB"
+        schema: "TEST_RAW"
+        targetTable: "CREDIT_CUSTOMERS"
+        columnNames:
+        - "CLIENTNUM"
+        - "CUSTOMER_AGE"
+        - "GENDER"
+        - "ATTRITION_FLAG"
+        - "DEPENDENT_COUNT"
+        - "EDUCATION_LEVEL"
+        - "MARITAL_STATUS"
+        - "INCOME_CATEGORY"
+        - "CARD_CATEGORY"
+        - "MONTHS_ON_BOOK"
+        - "TOTAL_RELATIONSHIP_COUNT"
+        - "MONTHS_INACTIVE_12_MON"
+        - "CONTACTS_COUNT_12_MON"
+        - "CREDIT_LIMIT"
+        - "TOTAL_REVOLVING_BAL"
+        - "AVG_OPEN_TO_BUY"
+        - "TOTAL_AMT_CHNG_Q4_Q1"
+        - "TOTAL_TRANS_AMT"
+        - "TOTAL_TRANS_CT"
+        - "TOTAL_CT_CHNG_Q4_Q1"
+        - "AVG_UTILIZATION_RATIO"
+        - "NAIVE_BAYES_CLASSIFIER_ATTRITION_FLAG_CARD_CATEGORY_CONTACTS_COUNT_12_MON_DEPENDENT_COUNT_EDUCATION_LEVEL_MONTHS_INACTIVE_12_MON_1"
+        - "NAIVE_BAYES_CLASSIFIER_ATTRITION_FLAG_CARD_CATEGORY_CONTACTS_COUNT_12_MON_DEPENDENT_COUNT_EDUCATION_LEVEL_MONTHS_INACTIVE_12_MON_2"
+        timeOffset:
+    Test_Filter:
+      type: "filter"
+      sources:
+      - "Check_Duplicates"
+      parameters:
+        componentName: "Test_Filter"
+        mode: "Basic"
+        filterConditions:
+        - - "clientnum_count"
+          - "Is"
+          - "Greater than"
+          - "1"
+        - - "CLIENTNUM"
+          - "Is"
+          - "Equal to"
+          - "FALSE"
+        - - "GENDER"
+          - "Is"
+          - "Equal to"
+          - "FALSE"
+        - - "pk not_null"
+          - "Is"
+          - "Equal to"
+          - "FALSE"
+        combineCondition: "Or"
+    Rules_Engine:
+      type: "calculator"
+      sources:
+      - "CREDIT_CUSTOMERS"
+      parameters:
+        componentName: "Rules_Engine"
+        includeInputColumns: "Yes"
+        calculations:
+        - - "CASE WHEN \"CLIENTNUM\" IS NULL THEN FALSE ELSE TRUE END"
+          - "pk not_null"
+        - - "CASE WHEN \"GENDER\" IN ('M', 'F') THEN TRUE ELSE FALSE END"
+          - "gender allowed values"
+        - - "CASE WHEN \"CUSTOMER_AGE\" >= 18 AND \"CUSTOMER_AGE\" <= 120 THEN TRUE\
+            \ ELSE FALSE END"
+          - "is_valid_age"
+    Check_Duplicates:
+      type: "window-calculation"
+      sources:
+      - "Rules_Engine"
+      parameters:
+        componentName: "Check_Duplicates"
+        includeInputColumns: "Yes"
+        partitionData:
+        - "CLIENTNUM"
+        orderingWithinPartitions:
+        functions:
+        - - "Count"
+          - "CLIENTNUM"
+          - "clientnum_count"
+    Assert View:
+      type: "assert-view-sf"
+      sources:
+      - "Test_Filter"
+      parameters:
+        componentName: "Assert View"
+        metadata:
+        values:
+        ignoreMetadataOrder: "No"
+        rowCountComparisonType: "Equal To"
+        rowCountValue: "0"
+    Create View:
+      type: "create-view"
+      sources:
+      - "Test_Filter"
+      parameters:
+        componentName: "Create View"
+        database: "TEST_DB"
+        schema: "TEST_VIEW"
+        viewName: "VW_TEST_FILTERED_CUSTOMERS"
+        secureView: "No"
+        viewType: "Standard"
+      postProcessing:
+        updateOutputMessage:
+        updateScalarVariables:
+        updateGridVariables:
+design:
+  components:
+    CREDIT_CUSTOMERS:
+      position:
+        x: 0
+        "y": 0
+      tempMetlId: 1
+    Test_Filter:
+      position:
+        x: 530
+        "y": 0
+      tempMetlId:
+    Rules_Engine:
+      position:
+        x: 290
+        "y": -110
+      tempMetlId: 2
+    Check_Duplicates:
+      position:
+        x: 360
+        "y": 70
+      tempMetlId:
+    Assert View:
+      position:
+        x: 690
+        "y": 0
+      tempMetlId:
+    Create View:
+      position:
+        x: 690
+        "y": -120
+      tempMetlId:
